@@ -1074,86 +1074,87 @@ out:
 	return "(no name)";
 }
 
-static void walk_die(Dwarf_Die *die, GtkTreeStore *store, GtkTreeIter *parent, int level)
+static void walk_die(Dwarf_Die *root, GtkTreeStore *store, GtkTreeIter *parent, int level)
 {
 	GtkTreeIter iter;
 	GtkTreePath *path;
-	Dwarf_Die next;
-	int tag = dwarf_tag(die);
-	const gchar *name = die_name(die);
-	gchar *markup = NULL;
-	char buf[32];
+	Dwarf_Die next, *die = &next;
 
-	if (dwarf_hasattr(die, DW_AT_declaration) || tag == DW_TAG_imported_declaration) {
-		const char *decl = "(decl)";
+	*die = *root;
+	while (dwarf != NULL) {
+		int tag = dwarf_tag(die);
+		const gchar *name = die_name(die) ?: "no name";
+		gchar *markup = NULL;
+		char buf[32];
 
-		if (tag == DW_TAG_imported_declaration)
-			decl = "";
+		if (dwarf_hasattr(die, DW_AT_declaration) || tag == DW_TAG_imported_declaration) {
+			const char *decl = "(decl)";
 
-		markup = g_strdup_printf("<span foreground=\"grey\">%s %s</span>",
-					 dwarview_tag_name(tag), decl, -1);
-	}
+			if (tag == DW_TAG_imported_declaration)
+				decl = "";
 
-	snprintf(buf, sizeof(buf), "%#lx", dwarf_dieoffset(die));
-	gtk_tree_store_append(store, &iter, parent);
-	gtk_tree_store_set(store, &iter, 0, buf,
-			   1, markup ?: dwarview_tag_name(tag),
-			   2, name, -1);
-	g_free(markup);
-
-	path = gtk_tree_model_get_path(GTK_TREE_MODEL(store), &iter);
-	g_hash_table_insert(die_map, (void *)dwarf_dieoffset(die), path);
-
-	/* currently function and variable type can be searched */
-	switch (tag) {
-	case DW_TAG_subprogram:
-	case DW_TAG_inlined_subroutine:
-	case DW_TAG_entry_point:
-		if (g_strcmp0(name, "(no name)")) {
-			struct search_item *item = g_malloc(sizeof(*item));
-			bool is_first = (func_list == NULL);
-
-			item->name = g_strdup(name);
-			item->path = path;
-			func_list = g_list_prepend(func_list, item);
-
-			if (is_first)
-				func_first = func_list;
+			markup = g_strdup_printf("<span foreground=\"grey\">%s %s</span>",
+						 dwarview_tag_name(tag), decl, -1);
 		}
-		break;
-	case DW_TAG_variable:
-	case DW_TAG_constant:
-		if (g_strcmp0(name, "(no name)")) {
-			struct search_item *item = g_malloc(sizeof(*item));
-			bool is_first = (var_list == NULL);
 
-			item->name = g_strdup(name);
-			item->path = path;
-			var_list = g_list_prepend(var_list, item);
+		snprintf(buf, sizeof(buf), "%#lx", dwarf_dieoffset(die));
+		gtk_tree_store_append(store, &iter, parent);
+		gtk_tree_store_set(store, &iter, 0, buf,
+				   1, markup ?: dwarview_tag_name(tag),
+				   2, name, -1);
+		g_free(markup);
 
-			if (is_first)
-				var_first = var_list;
+		path = gtk_tree_model_get_path(GTK_TREE_MODEL(store), &iter);
+		g_hash_table_insert(die_map, (void *)dwarf_dieoffset(die), path);
+
+		/* currently function and variable type can be searched */
+		switch (tag) {
+		case DW_TAG_subprogram:
+		case DW_TAG_inlined_subroutine:
+		case DW_TAG_entry_point:
+			if (g_strcmp0(name, "(no name)")) {
+				struct search_item *item = g_malloc(sizeof(*item));
+				bool is_first = (func_list == NULL);
+
+				item->name = g_strdup(name);
+				item->path = path;
+				func_list = g_list_prepend(func_list, item);
+
+				if (is_first)
+					func_first = func_list;
+			}
+			break;
+		case DW_TAG_variable:
+		case DW_TAG_constant:
+			if (g_strcmp0(name, "(no name)")) {
+				struct search_item *item = g_malloc(sizeof(*item));
+				bool is_first = (var_list == NULL);
+
+				item->name = g_strdup(name);
+				item->path = path;
+				var_list = g_list_prepend(var_list, item);
+
+				if (is_first)
+					var_first = var_list;
+			}
+			break;
+		default:
+			break;
 		}
-		break;
-	default:
-		break;
-	}
 
-	if (dwarf_haschildren(die)) {
-		if (dwarf_child(die, &next)) {
-			printf("bug?\n");
-			return;
+		if (dwarf_haschildren(die)) {
+			Dwarf_Die child;
+
+			if (dwarf_child(die, &child) == 0)
+				walk_die(&child, store, &iter, level + 1);
 		}
-		walk_die(&next, store, &iter, level+1);
+
+		if (level == 1)
+			break;
+
+		if (dwarf_siblingof(die, &next) != 0)
+			break;
 	}
-
-	if (level == 1)
-		return;
-
-	if (dwarf_siblingof(die, &next) != 0)
-		return;
-
-	walk_die(&next, store, parent, level);
 }
 
 static void destroy_item(gpointer data)
