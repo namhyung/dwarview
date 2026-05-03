@@ -50,6 +50,7 @@ struct content_arg {
 	GtkStatusbar *status;
 	guint status_ctx;
 	Dwarf_Off off;
+	unsigned long count;
 	size_t total_size;
 	char msgbuf[4096];
 };
@@ -1074,7 +1075,7 @@ out:
 	return "(no name)";
 }
 
-static void walk_die(Dwarf_Die *root, GtkTreeStore *store, GtkTreeIter *parent, int level)
+static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *parent, int level)
 {
 	GtkTreeIter iter;
 	GtkTreePath *path;
@@ -1087,6 +1088,16 @@ static void walk_die(Dwarf_Die *root, GtkTreeStore *store, GtkTreeIter *parent, 
 		gchar *markup = NULL;
 		char buf[32];
 
+		if ((++arg->count % 100) == 0) {
+			if (gtk_events_pending())
+				gtk_main_iteration();
+
+			gtk_statusbar_pop(arg->status, arg->status_ctx);
+			g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Opening %s ... (%lu/%lu)",
+				   arg->filename, dwarf_dieoffset(die), arg->total_size);
+			gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
+		}
+
 		if (dwarf_hasattr(die, DW_AT_declaration) || tag == DW_TAG_imported_declaration) {
 			const char *decl = "(decl)";
 
@@ -1098,13 +1109,13 @@ static void walk_die(Dwarf_Die *root, GtkTreeStore *store, GtkTreeIter *parent, 
 		}
 
 		snprintf(buf, sizeof(buf), "%#lx", dwarf_dieoffset(die));
-		gtk_tree_store_append(store, &iter, parent);
-		gtk_tree_store_set(store, &iter, 0, buf,
+		gtk_tree_store_append(arg->main_store, &iter, parent);
+		gtk_tree_store_set(arg->main_store, &iter, 0, buf,
 				   1, markup ?: dwarview_tag_name(tag),
 				   2, name, -1);
 		g_free(markup);
 
-		path = gtk_tree_model_get_path(GTK_TREE_MODEL(store), &iter);
+		path = gtk_tree_model_get_path(GTK_TREE_MODEL(arg->main_store), &iter);
 		g_hash_table_insert(die_map, (void *)dwarf_dieoffset(die), path);
 
 		/* currently function and variable type can be searched */
@@ -1146,7 +1157,7 @@ static void walk_die(Dwarf_Die *root, GtkTreeStore *store, GtkTreeIter *parent, 
 			Dwarf_Die child;
 
 			if (dwarf_child(die, &child) == 0)
-				walk_die(&child, store, &iter, level + 1);
+				walk_die(&child, arg, &iter, level + 1);
 		}
 
 		if (level == 1)
@@ -1256,11 +1267,7 @@ static guint add_die_content(void *_arg)
 			break;
 		}
 
-		gtk_statusbar_pop(arg->status, arg->status_ctx);
-		g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Opening %s ... (%lu/%lu)",
-			   arg->filename, off, arg->total_size);
-		gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
-		walk_die(&child, main_store, parent, 1);
+		walk_die(&child, arg, parent, 1);
 	}
 	while (dwarf_siblingof(&child, &child) == 0);
 
