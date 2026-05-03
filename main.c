@@ -498,9 +498,11 @@ static char *type_name(Dwarf_Die *die)
 	case DW_FORM_ref_addr:
 	case DW_FORM_ref_sig8:
 	case DW_FORM_GNU_ref_alt:
-		dwarf_formref_die(&attr, &ref);
-		name = type_name(&ref);
-		break;
+		if (dwarf_formref_die(&attr, &ref)) {
+			name = type_name(&ref);
+			break;
+		}
+		/* fall through */;
 	default:
 		name = strdup("");
 		break;
@@ -619,7 +621,10 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	case DW_FORM_ref_addr:
 	case DW_FORM_ref_sig8:
 	case DW_FORM_GNU_ref_alt:
-		dwarf_formref(attr, &off);
+		if (dwarf_formref(attr, &off) < 0) {
+			val_str = g_strdup("cannot get ref");
+			break;
+		}
 		raw_value = off;
 
 		dwarf_formref_die(attr, &die);
