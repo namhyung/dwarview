@@ -38,6 +38,7 @@ static const Dwfl_Callbacks offline_callbacks = {
 	.find_elf = dwfl_build_id_find_elf,
 };
 
+static Dwfl *dwfl;
 static Dwarf *dwarf;
 
 static GtkBuilder *builder;
@@ -106,37 +107,41 @@ static int open_dwarf_file(char *path)
 {
 	int fd;
 	int err;
-	Dwfl *dwfl;
-	Dwfl_Module *mod;
+	Dwfl *new_dwfl;
+	Dwfl_Module *mod = NULL;
+	Dwarf *new_dwarf;
 	Dwarf_Addr bias;
 
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return errno;
 
-	dwfl = dwfl_begin(&offline_callbacks);
-	if (!dwfl)
+	new_dwfl = dwfl_begin(&offline_callbacks);
+	if (!new_dwfl)
 		goto error;
 
-	dwfl_report_begin(dwfl);
-	mod = dwfl_report_offline(dwfl, "", "", fd);
+	dwfl_report_begin(new_dwfl);
+	mod = dwfl_report_offline(new_dwfl, "", "", fd);
 	if (!mod)
 		goto error;
 
-	dwarf = dwfl_module_getdwarf(mod, &bias);
-	if (!dwarf)
+	new_dwarf = dwfl_module_getdwarf(mod, &bias);
+	if (!new_dwarf)
 		goto error;
 
-	dwfl_report_end(dwfl, NULL, NULL);
+	dwfl_report_end(new_dwfl, NULL, NULL);
+
+	dwfl = new_dwfl;
+	dwarf = new_dwarf;
 
 	return 0;
 
 error:
 	err = dwarf_errno();
 
-	if (dwfl)
-		dwfl_end(dwfl);
-	else
+	if (new_dwfl)
+		dwfl_end(new_dwfl);
+	if (!mod)
 		close(fd);
 
 	if (err == 0)
@@ -146,10 +151,13 @@ error:
 
 static void close_dwarf_file(void)
 {
-	if (dwarf == NULL)
+	if (dwarf == NULL && dwfl == NULL)
 		return;
 
-	dwarf_end(dwarf);
+	if (dwfl != NULL) {
+		dwfl_end(dwfl);
+		dwfl = NULL;
+	}
 	dwarf = NULL;
 
 	gtk_tree_store_clear(arg->main_store);
@@ -938,11 +946,16 @@ static void on_file_open(GtkMenuItem *menu, gpointer *window)
 	filename = gtk_file_chooser_get_filename(chooser);
 	g_object_unref(native);
 
+	if (filename == NULL)
+		return;
+
 	close_dwarf_file();
 	res = open_dwarf_file(filename);
-	if (res != 0)
+	if (res != 0) {
 		show_warning(GTK_WIDGET(window), "Error: %s: %s\n",
 			     filename, dwarf_errmsg(res));
+		g_free(filename);
+	}
 	else
 		add_contents(builder, filename);
 }
