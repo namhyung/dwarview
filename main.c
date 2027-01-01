@@ -392,11 +392,11 @@ static char *print_file_name(Dwarf_Die *die, int idx)
 {
 	Dwarf_Files *files;
 	const gchar *dir_prefix = NULL;
-	Dwarf_Word file_idx;
 	Dwarf_Attribute attr;
 	Dwarf_Die cudie;
 
-	dwarf_diecu(die, &cudie, NULL, NULL);
+	if (dwarf_diecu(die, &cudie, NULL, NULL) == NULL)
+		return g_strdup_printf("Unknown file: %d", idx);
 
 	if (dwarf_attr(&cudie, DW_AT_comp_dir, &attr))
 		dir_prefix = dwarf_formstring(&attr);
@@ -405,7 +405,10 @@ static char *print_file_name(Dwarf_Die *die, int idx)
 		const gchar *short_name = NULL;
 		const gchar *full_path = dwarf_filesrc(files, idx, NULL, NULL);
 
-		if (g_str_has_prefix(full_path, dir_prefix)) {
+		if (full_path == NULL)
+			return g_strdup_printf("Unknown file: %d", idx);
+
+		if (dir_prefix && g_str_has_prefix(full_path, dir_prefix)) {
 			short_name = full_path + strlen(dir_prefix);
 			while (*short_name == '/')
 				short_name++;
@@ -414,63 +417,71 @@ static char *print_file_name(Dwarf_Die *die, int idx)
 		return g_strdup(short_name ?: full_path);
 	}
 	else
-		return g_strdup_printf("Unknown file: %d\n", idx);
+		return g_strdup_printf("Unknown file: %d", idx);
 }
 
 static char *print_addr_ranges(Dwarf_Die *die)
 {
 	ptrdiff_t offset = 0;
 	Dwarf_Addr base, start, end;
-	char *result = NULL;
+	GString *result = NULL;
 
 	while ((offset = dwarf_ranges(die, offset, &base, &start, &end)) > 0) {
-		result = g_strdup_printf("%s%s[%lx,%lx)", result ?: "",
-					 result ? ", " : "", start, end);
+		if (result == NULL)
+			result = g_string_new(NULL);
+		else
+			g_string_append(result, ", ");
+		g_string_append_printf(result, "[%lx,%lx)", start, end);
 	}
 
-	return result;
+	return result ? g_string_free(result, FALSE) : NULL;
 }
 
 static char *die_location(Dwarf_Die *die)
 {
 	gchar *file = NULL;
+	gchar *res;
 	gint line = 0;
 
 	if (dwarf_hasattr(die, DW_AT_decl_file) || dwarf_hasattr(die, DW_AT_call_file)) {
 		Dwarf_Die cudie;
-		Dwarf_Word file_idx;
+		Dwarf_Word file_idx = 0;
 		Dwarf_Attribute attr;
 
-		dwarf_diecu(die, &cudie, NULL, NULL);
-
-		if (dwarf_attr(die, DW_AT_decl_file, &attr) == NULL)
-			dwarf_attr(die, DW_AT_call_file, &attr);
-
-		dwarf_formudata(&attr, &file_idx);
-		file = print_file_name(&cudie, file_idx);
+		if (dwarf_diecu(die, &cudie, NULL, NULL) != NULL) {
+			if (dwarf_attr(die, DW_AT_decl_file, &attr) != NULL ||
+			    dwarf_attr(die, DW_AT_call_file, &attr) != NULL) {
+				if (dwarf_formudata(&attr, &file_idx) == 0)
+					file = print_file_name(&cudie, file_idx);
+			}
+		}
 	}
 	if (dwarf_hasattr(die, DW_AT_decl_line) || dwarf_hasattr(die, DW_AT_call_line)) {
-		Dwarf_Word lineno;
+		Dwarf_Word lineno = 0;
 		Dwarf_Attribute attr;
 
-		if (dwarf_attr(die, DW_AT_decl_line, &attr) == NULL)
-			dwarf_attr(die, DW_AT_call_line, &attr);
-
-		dwarf_formudata(&attr, &lineno);
-		line = lineno;
+		if (dwarf_attr(die, DW_AT_decl_line, &attr) != NULL ||
+		    dwarf_attr(die, DW_AT_call_line, &attr) != NULL) {
+			if (dwarf_formudata(&attr, &lineno) == 0)
+				line = lineno;
+		}
 	}
 
-	return g_strdup_printf(" in %s:%d", file ?: "(unknown)", line);
+	res = g_strdup_printf(" in %s:%d", file ?: "(unknown)", line);
+	g_free(file);
+	return res;
 }
 
-static char *type_name(Dwarf_Die *die)
+static char *type_name_depth(Dwarf_Die *die, int depth)
 {
 	char *type = NULL;
 	char *name = NULL;
 	int tag = dwarf_tag(die);
-	Dwarf_Off off;
 	Dwarf_Die ref;
 	Dwarf_Attribute attr;
+
+	if (depth > 32)
+		return g_strdup("...");
 
 	if (dwarf_hasattr(die, DW_AT_name))
 		name = (char *)dwarf_diename(die);
@@ -505,7 +516,8 @@ static char *type_name(Dwarf_Die *die)
 	if (!dwarf_hasattr(die, DW_AT_type))
 		return g_strdup_printf("no type");
 
-	dwarf_attr(die, DW_AT_type, &attr);
+	if (dwarf_attr(die, DW_AT_type, &attr) == NULL)
+		return g_strdup_printf("no type");
 
 	switch (dwarf_whatform(&attr)) {
 	case DW_FORM_ref1:
@@ -517,12 +529,12 @@ static char *type_name(Dwarf_Die *die)
 	case DW_FORM_ref_sig8:
 	case DW_FORM_GNU_ref_alt:
 		if (dwarf_formref_die(&attr, &ref)) {
-			name = type_name(&ref);
+			name = type_name_depth(&ref, depth + 1);
 			break;
 		}
-		/* fall through */;
+		/* fall through */
 	default:
-		name = strdup("");
+		name = g_strdup("");
 		break;
 	}
 
@@ -552,8 +564,13 @@ static char *type_name(Dwarf_Die *die)
 		break;
 	}
 
-	free(name);
+	g_free(name);
 	return type;
+}
+
+static char *type_name(Dwarf_Die *die)
+{
+	return type_name_depth(die, 0);
 }
 
 struct attr_arg {
@@ -570,15 +587,16 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	unsigned form = dwarf_whatform(attr);
 	unsigned long raw_value = 0;
 	gpointer val_str = NULL;
+	bool flag = false;
 	Dwarf_Block block;
-	Dwarf_Word data;
-	Dwarf_Addr addr;
-	Dwarf_Off off;
+	Dwarf_Word data = 0;
+	Dwarf_Addr addr = 0;
 	Dwarf_Die die;
 
 	switch (form) {
 	case DW_FORM_flag:
-		raw_value = *attr->valp;
+		if (dwarf_formflag(attr, &flag) == 0)
+			raw_value = flag ? 1 : 0;
 		val_str = g_strdup_printf("%s", raw_value ? "True" : "False");
 		break;
 	case DW_FORM_flag_present:
@@ -586,8 +604,6 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 		val_str = g_strdup("True");
 		break;
 	case DW_FORM_string:
-		val_str = g_strdup(attr->valp);
-		break;
 	case DW_FORM_strp:
 	case DW_FORM_GNU_strp_alt:
 		val_str = g_strdup(dwarf_formstring(attr));
@@ -599,8 +615,8 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	case DW_FORM_sdata:
 	case DW_FORM_udata:
 	case DW_FORM_sec_offset:
-		dwarf_formudata(attr, &data);
-		raw_value = data;
+		if (dwarf_formudata(attr, &data) == 0)
+			raw_value = data;
 		if (name == DW_AT_decl_file || name == DW_AT_call_file)
 			val_str = print_file_name(arg->diep, raw_value);
 		else if (name == DW_AT_decl_line || name == DW_AT_call_line)
@@ -619,16 +635,17 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	case DW_FORM_block4:
 	case DW_FORM_block:
 	case DW_FORM_exprloc:
-		dwarf_formblock(attr, &block);
-		raw_value = block.length;
-		if (form == DW_FORM_exprloc)
-			val_str = print_exprloc(&block);
-		else
-			val_str = print_block(&block);
+		if (dwarf_formblock(attr, &block) == 0) {
+			raw_value = block.length;
+			if (form == DW_FORM_exprloc)
+				val_str = print_exprloc(&block);
+			else
+				val_str = print_block(&block);
+		}
 		break;
 	case DW_FORM_addr:
-		dwarf_formaddr(attr, &addr);
-		raw_value = addr;
+		if (dwarf_formaddr(attr, &addr) == 0)
+			raw_value = addr;
 		val_str = g_strdup_printf("%#lx", raw_value);
 		break;
 	case DW_FORM_ref1:
@@ -639,19 +656,17 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	case DW_FORM_ref_addr:
 	case DW_FORM_ref_sig8:
 	case DW_FORM_GNU_ref_alt:
-		if (dwarf_formref(attr, &off) < 0) {
+		if (dwarf_formref_die(attr, &die) == NULL) {
 			val_str = g_strdup("cannot get ref");
 			break;
 		}
-		raw_value = off;
-
-		dwarf_formref_die(attr, &die);
+		raw_value = dwarf_dieoffset(&die);
 
 		if (name == DW_AT_type) {
 			char *type = type_name(&die);
 
 			val_str = g_strdup_printf("%#lx (%s)", raw_value, type);
-			free(type);
+			g_free(type);
 		}
 		else if (dwarf_diename(&die)) {
 			val_str = g_strdup_printf("%#lx (%s)", raw_value,
@@ -1110,14 +1125,13 @@ static void add_gtk_callbacks(GtkBuilder *builder)
 	setup_search_status(builder);
 }
 
-static const char *die_name(Dwarf_Die *die)
+static gchar *die_name(Dwarf_Die *die)
 {
-	Dwarf_Off off;
 	Dwarf_Die pos = *die;
 	Dwarf_Die origin;
 	Dwarf_Attribute attr;
-	const char *name;
-	static char buf[4096];
+	char buf[4096];
+	int depth;
 
 	switch (dwarf_tag(die)) {
 	case DW_TAG_structure_type:
@@ -1139,27 +1153,34 @@ static const char *die_name(Dwarf_Die *die)
 		break;
 	}
 
-	while (true) {
-		if (dwarf_attr(&pos, DW_AT_name, &attr))
-			return dwarf_formstring(&attr);
+	for (depth = 0; depth < 32; depth++) {
+		if (dwarf_attr(&pos, DW_AT_name, &attr)) {
+			const char *name = dwarf_formstring(&attr);
+
+			return g_strdup(name ?: "(no name)");
+		}
 		/* use linkage name only if it can demangle the name */
 		if (dwarf_attr(&pos, DW_AT_linkage_name, &attr) && demangler_enabled()) {
-			demangle(dwarf_formstring(&attr), buf, sizeof(buf));
-			return buf;
+			const char *linkage = dwarf_formstring(&attr);
+
+			if (linkage != NULL) {
+				demangle(linkage, buf, sizeof(buf));
+				return g_strdup(buf);
+			}
 		}
 
 		if (dwarf_attr(&pos, DW_AT_abstract_origin, &attr) == NULL &&
 		    dwarf_attr(&pos, DW_AT_specification, &attr) == NULL &&
 		    dwarf_attr(&pos, DW_AT_import, &attr) == NULL)
-			goto out;
+			break;
 
 		if (dwarf_formref_die(&attr, &origin) == NULL)
-			goto out;
+			break;
 
 		pos = origin;
 	}
-out:
-	return "(no name)";
+
+	return g_strdup("(no name)");
 }
 
 static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *parent, int level)
@@ -1171,7 +1192,8 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 	*die = *root;
 	while (dwarf != NULL) {
 		int tag = dwarf_tag(die);
-		const gchar *name = die_name(die) ?: "no name";
+		gchar *name = die_name(die);
+		const gchar *display_name = name ?: "(no name)";
 		gchar *markup = NULL;
 		char buf[32];
 
@@ -1199,7 +1221,7 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 		gtk_tree_store_append(arg->main_store, &iter, parent);
 		gtk_tree_store_set(arg->main_store, &iter, 0, buf,
 				   1, markup ?: dwarview_tag_name(tag),
-				   2, name, -1);
+				   2, display_name, -1);
 		g_free(markup);
 
 		path = gtk_tree_model_get_path(GTK_TREE_MODEL(arg->main_store), &iter);
@@ -1210,11 +1232,11 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 		case DW_TAG_subprogram:
 		case DW_TAG_inlined_subroutine:
 		case DW_TAG_entry_point:
-			if (g_strcmp0(name, "(no name)")) {
+			if (g_strcmp0(display_name, "(no name)")) {
 				struct search_item *item = g_malloc(sizeof(*item));
 				bool is_first = (func_list == NULL);
 
-				item->name = g_strdup(name);
+				item->name = g_strdup(display_name);
 				item->path = path;
 				func_list = g_list_prepend(func_list, item);
 
@@ -1224,11 +1246,11 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 			break;
 		case DW_TAG_variable:
 		case DW_TAG_constant:
-			if (g_strcmp0(name, "(no name)")) {
+			if (g_strcmp0(display_name, "(no name)")) {
 				struct search_item *item = g_malloc(sizeof(*item));
 				bool is_first = (var_list == NULL);
 
-				item->name = g_strdup(name);
+				item->name = g_strdup(display_name);
 				item->path = path;
 				var_list = g_list_prepend(var_list, item);
 
@@ -1239,6 +1261,8 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 		default:
 			break;
 		}
+
+		g_free(name);
 
 		if (dwarf_haschildren(die)) {
 			Dwarf_Die child;
