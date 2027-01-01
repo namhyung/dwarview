@@ -668,18 +668,29 @@ static void on_cursor_changed(GtkTreeView *view, gpointer data)
 	GtkTreeModel *attr_model = gtk_tree_view_get_model(attr_view);
 	GtkTreeIter iter;
 	GValue val = G_VALUE_INIT;
+	const char *off_str;
 	Dwarf_Off off;
 	Dwarf_Die die;
 	struct attr_arg arg = {
 		.diep = &die,
 		.store = GTK_TREE_STORE(attr_model),
 	};
-	char buf[32];
+
+	if (dwarf == NULL)
+		return;
 
 	GtkTreeSelection *selection = gtk_tree_view_get_selection(view);
-	gtk_tree_selection_get_selected(selection, NULL, &iter);
+	if (!gtk_tree_selection_get_selected(selection, NULL, &iter))
+		return;
+
 	gtk_tree_model_get_value(main_model, &iter, 0, &val);
-	off = strtoul(g_value_get_string(&val), NULL, 0);
+	off_str = g_value_get_string(&val);
+	if (off_str == NULL || *off_str == '\0') {
+		g_value_unset(&val);
+		gtk_tree_store_clear(arg.store);
+		return;
+	}
+	off = strtoul(off_str, NULL, 0);
 	g_value_unset(&val);
 
 	if (dwarf_offdie(dwarf, off, &die) == NULL) {
@@ -884,10 +895,14 @@ static void on_search_result(GtkTreeView *view, GtkTreePath *path,
 	GValue val = G_VALUE_INIT;
 	gboolean expanded;
 
-	gtk_tree_model_get_iter(model, &iter, path);
+	if (!gtk_tree_model_get_iter(model, &iter, path))
+		return;
 	gtk_tree_model_get_value(model, &iter, 2, &val);
 	main_path = g_value_get_pointer(&val);
 	g_value_unset(&val);
+
+	if (main_path == NULL)
+		return;
 
 	expanded = gtk_tree_view_row_expanded(main_view, main_path);
 
@@ -982,20 +997,28 @@ static gboolean on_attr_press(GtkWidget *widget, GdkEvent *event, gpointer data)
 	if (event->button.type != GDK_2BUTTON_PRESS)
 		return FALSE;
 
+	if (die_map == NULL)
+		return FALSE;
+
 	gtk_tree_view_get_cursor(view, &path, NULL);
 	if (path == NULL)
 		return FALSE;
 
-	gtk_tree_model_get_iter(model, &iter, path);
+	if (!gtk_tree_model_get_iter(model, &iter, path)) {
+		gtk_tree_path_free(path);
+		return FALSE;
+	}
 
 	gtk_tree_model_get_value(model, &iter, 1, &val);
 	type = g_value_get_string(&val);
-	if (!strncmp(type, "ref", 3))
+	if (type != NULL && !strncmp(type, "ref", 3))
 		ref = TRUE;
 	g_value_unset(&val);
 
-	if (!ref)
+	if (!ref) {
+		gtk_tree_path_free(path);
 		return FALSE;
+	}
 
 	gtk_tree_model_get_value(model, &iter, 2, &val);
 	off = g_value_get_ulong(&val);
@@ -1003,7 +1026,7 @@ static gboolean on_attr_press(GtkWidget *widget, GdkEvent *event, gpointer data)
 
 	gtk_tree_path_free(path);
 
-	path = g_hash_table_lookup(die_map, (void *)off);
+	path = g_hash_table_lookup(die_map, (void *)(uintptr_t)off);
 	if (path == NULL)
 		return FALSE;
 
