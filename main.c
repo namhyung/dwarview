@@ -251,7 +251,7 @@ static char *print_block(Dwarf_Block *block)
 {
 	int i;
 	int len = block->length;
-	char *result = g_malloc(len * 3 + 1);
+	char *result = g_malloc0(len * 3 + 1);
 
 	for (i = 0; i < len; i++) {
 		snprintf(&result[i * 3], 4, "%02x ", block->data[i]);
@@ -260,23 +260,26 @@ static char *print_block(Dwarf_Block *block)
 	return result;
 }
 
-long read_sleb128(unsigned char *data, int *nbytes)
+static long read_sleb128(const unsigned char *data, int max_bytes, int *nbytes)
 {
-	int n = 1;
-	long val = *data & 0x7f;
+	int n = 0;
+	unsigned long val = 0;
+	unsigned char byte = 0;
 
-	while (*data & 0x80) {
-		data++;
-
-		val |= ((unsigned long)(*data & 0x7f) << (7 * n));
+	while (n < max_bytes) {
+		byte = data[n];
+		if (n * 7 < 64)
+			val |= ((unsigned long)(byte & 0x7f) << (7 * n));
 		n++;
+		if ((byte & 0x80) == 0)
+			break;
 	}
 
-	if (val & (1UL << (7 * n - 1)))
-		val |= (-1UL << (7 * n));  /* sign extension */
+	if (n > 0 && (n * 7) < 64 && (byte & 0x40))
+		val |= (~0UL << (7 * n));  /* sign extension */
 
 	*nbytes = n;
-	return val;
+	return (long)val;
 }
 
 static const char *get_regname(int regno)
@@ -318,76 +321,71 @@ static char *print_exprloc(Dwarf_Block *block)
 {
 	int i, n, k;
 	int len = block->length;
-	int pos = 0;
-	int size = 4096;
-	char *result = g_malloc(size);
+	GString *result = g_string_new(NULL);
 	long sarg;
 	unsigned long uarg;
 
 	for (i = 0; i < len; i++) {
 		switch (block->data[i]) {
 		case 0x03:
+			if (i + 1 + (int)sizeof(uarg) > len) {
+				g_string_append_printf(result, "%02x ", block->data[i]);
+				break;
+			}
 			memcpy(&uarg, block->data + i + 1, sizeof(uarg));
-			pos += snprintf(result + pos, size - pos, "03 ");
-			for (k = 0; k < sizeof(uarg); k++)
-				pos += snprintf(result + pos, size - pos,
-						"%02x ", block->data[i + k + 1]);
-			pos += snprintf(result + pos, size - pos,
-					"(addr %#lx) ", uarg);
-			i += sizeof(uarg);
+			g_string_append(result, "03 ");
+			for (k = 0; k < (int)sizeof(uarg); k++)
+				g_string_append_printf(result, "%02x ",
+						       block->data[i + k + 1]);
+			g_string_append_printf(result, "(addr %#lx) ", uarg);
+			i += (int)sizeof(uarg);
 			break;
 		case 0x06:
-			pos += snprintf(result + pos, size - pos,
-					"06 (deref) ");
+			g_string_append(result, "06 (deref) ");
 			break;
 		case 0x30 ... 0x4f:
-			pos += snprintf(result + pos, size - pos,
-					"%02x (literal %d) ", block->data[i],
-					block->data[i] - 0x30);
+			g_string_append_printf(result, "%02x (literal %d) ",
+					       block->data[i],
+					       block->data[i] - 0x30);
 			break;
 		case 0x50 ... 0x6f:
-			pos += snprintf(result + pos, size - pos,
-					"%02x (reg%d: %s) ", block->data[i],
-					block->data[i] - 0x50,
-					get_regname(block->data[i] - 0x50));
+			g_string_append_printf(result, "%02x (reg%d: %s) ",
+					       block->data[i],
+					       block->data[i] - 0x50,
+					       get_regname(block->data[i] - 0x50));
 			break;
 		case 0x70 ... 0x8f:
-			sarg = read_sleb128(block->data + i + 1, &n);
-			pos += snprintf(result + pos, size - pos,
-					"%02x ", block->data[i]);
+			sarg = read_sleb128(block->data + i + 1, len - i - 1, &n);
+			g_string_append_printf(result, "%02x ", block->data[i]);
 			for (k = 0; k < n; k++)
-				pos += snprintf(result + pos, size - pos,
-						"%02x ", block->data[i + k + 1]);
-			pos += snprintf(result + pos, size - pos,
-					"(%s%+ld) ", get_regname(block->data[i] - 0x70), sarg);
+				g_string_append_printf(result, "%02x ",
+						       block->data[i + k + 1]);
+			g_string_append_printf(result, "(%s%+ld) ",
+					       get_regname(block->data[i] - 0x70), sarg);
 			i += n;
 			break;
 		case 0x91:
-			sarg = read_sleb128(block->data + i + 1, &n);
-			pos += snprintf(result + pos, size - pos, "91 ");
+			sarg = read_sleb128(block->data + i + 1, len - i - 1, &n);
+			g_string_append(result, "91 ");
 			for (k = 0; k < n; k++)
-				pos += snprintf(result + pos, size - pos,
-						"%02x ", block->data[i + k + 1]);
-			pos += snprintf(result + pos, size - pos,
-					"(fbreg%+ld) ", sarg);
+				g_string_append_printf(result, "%02x ",
+						       block->data[i + k + 1]);
+			g_string_append_printf(result, "(fbreg%+ld) ", sarg);
 			i += n;
 			break;
 		case 0x96:
-			pos += snprintf(result + pos, size - pos,
-					"96 (nop) ");
+			g_string_append(result, "96 (nop) ");
 			break;
 		case 0x9c:
-			pos += snprintf(result + pos, size - pos,
-					"9c (cfa) ");
+			g_string_append(result, "9c (cfa) ");
 			break;
 		default:
-			pos += snprintf(result + pos, size - pos,
-					"%02x ", block->data[i]);
+			g_string_append_printf(result, "%02x ", block->data[i]);
 			break;
 		}
 	}
 
-	return result;
+	return g_string_free(result, FALSE);
 }
 
 static char *print_file_name(Dwarf_Die *die, int idx)
