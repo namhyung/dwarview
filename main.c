@@ -1214,7 +1214,7 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 				decl = "";
 
 			markup = g_strdup_printf("<span foreground=\"grey\">%s %s</span>",
-						 dwarview_tag_name(tag), decl, -1);
+						 dwarview_tag_name(tag), decl);
 		}
 
 		snprintf(buf, sizeof(buf), "%#lx", dwarf_dieoffset(die));
@@ -1225,7 +1225,7 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 		g_free(markup);
 
 		path = gtk_tree_model_get_path(GTK_TREE_MODEL(arg->main_store), &iter);
-		g_hash_table_insert(die_map, (void *)dwarf_dieoffset(die), path);
+		g_hash_table_replace(die_map, (void *)(uintptr_t)dwarf_dieoffset(die), path);
 
 		/* currently function and variable type can be searched */
 		switch (tag) {
@@ -1237,7 +1237,7 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 				bool is_first = (func_list == NULL);
 
 				item->name = g_strdup(display_name);
-				item->path = path;
+				item->path = gtk_tree_path_copy(path);
 				func_list = g_list_prepend(func_list, item);
 
 				if (is_first)
@@ -1251,7 +1251,7 @@ static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *pare
 				bool is_first = (var_list == NULL);
 
 				item->name = g_strdup(display_name);
-				item->path = path;
+				item->path = gtk_tree_path_copy(path);
 				var_list = g_list_prepend(var_list, item);
 
 				if (is_first)
@@ -1317,10 +1317,10 @@ static guint add_die_content(void *_arg)
 	gtk_tree_store_append(main_store, &iter, NULL);
 	gtk_tree_store_set(main_store, &iter, 0, buf,
 			   1, dwarview_tag_name(dwarf_tag(&die)),
-			   2, dwarf_diename(&die), -1);
+			   2, dwarf_diename(&die) ?: "(no name)", -1);
 
-	g_hash_table_insert(die_map, (void *)(off + sz),
-			    gtk_tree_model_get_path(GTK_TREE_MODEL(main_store), &iter));
+	g_hash_table_replace(die_map, (void *)(uintptr_t)(off + sz),
+			     gtk_tree_model_get_path(GTK_TREE_MODEL(main_store), &iter));
 
 	gtk_tree_store_append(main_store, &func, &iter);
 	gtk_tree_store_set(main_store, &func, 0, "", 1, "meta", 2, "functions", -1);
@@ -1403,7 +1403,8 @@ static void add_contents(GtkBuilder *builder, char *filename)
 	g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Opening %s ...", filename);
 	gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
 
-	die_map = g_hash_table_new(g_direct_hash, g_direct_equal);
+	die_map = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
+					(GDestroyNotify)gtk_tree_path_free);
 
 	data = get_elf_secdata(dwarf_getelf(dwarf), ".debug_info");
 	if (data)
