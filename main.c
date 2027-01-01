@@ -38,9 +38,16 @@ static const Dwfl_Callbacks offline_callbacks = {
 	.find_elf = dwfl_build_id_find_elf,
 };
 
+static Dwfl *dwfl;
 static Dwarf *dwarf;
 
 static GtkBuilder *builder;
+
+struct die_walk_frame {
+	Dwarf_Die die;
+	GtkTreeIter parent;
+	int level;
+};
 
 struct content_arg {
 	char *filename;
@@ -49,9 +56,18 @@ struct content_arg {
 	GtkTreeStore *attr_store;
 	GtkStatusbar *status;
 	guint status_ctx;
+	guint idle_id;
 	Dwarf_Off off;
+	Dwarf_Off last_off;
 	unsigned long count;
 	size_t total_size;
+	GArray *walk_stack;
+	Dwarf_Die cu_child;
+	bool has_cu_child;
+	GtkTreeIter func;
+	GtkTreeIter vars;
+	GtkTreeIter type;
+	GtkTreeIter misc;
 	char msgbuf[4096];
 };
 
@@ -63,6 +79,7 @@ struct search_status {
 	bool with_decl;
 	gint found;
 	guint ctx_id;
+	guint idle_id;
 	GList *curr;
 	gchar *text;
 	GPatternSpec *patt;
@@ -106,37 +123,41 @@ static int open_dwarf_file(char *path)
 {
 	int fd;
 	int err;
-	Dwfl *dwfl;
-	Dwfl_Module *mod;
+	Dwfl *new_dwfl;
+	Dwfl_Module *mod = NULL;
+	Dwarf *new_dwarf;
 	Dwarf_Addr bias;
 
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return errno;
 
-	dwfl = dwfl_begin(&offline_callbacks);
-	if (!dwfl)
+	new_dwfl = dwfl_begin(&offline_callbacks);
+	if (!new_dwfl)
 		goto error;
 
-	dwfl_report_begin(dwfl);
-	mod = dwfl_report_offline(dwfl, "", "", fd);
+	dwfl_report_begin(new_dwfl);
+	mod = dwfl_report_offline(new_dwfl, "", "", fd);
 	if (!mod)
 		goto error;
 
-	dwarf = dwfl_module_getdwarf(mod, &bias);
-	if (!dwarf)
+	new_dwarf = dwfl_module_getdwarf(mod, &bias);
+	if (!new_dwarf)
 		goto error;
 
-	dwfl_report_end(dwfl, NULL, NULL);
+	dwfl_report_end(new_dwfl, NULL, NULL);
+
+	dwfl = new_dwfl;
+	dwarf = new_dwarf;
 
 	return 0;
 
 error:
 	err = dwarf_errno();
 
-	if (dwfl)
-		dwfl_end(dwfl);
-	else
+	if (new_dwfl)
+		dwfl_end(new_dwfl);
+	if (!mod)
 		close(fd);
 
 	if (err == 0)
@@ -146,42 +167,69 @@ error:
 
 static void close_dwarf_file(void)
 {
-	if (dwarf == NULL)
+	if (arg != NULL && arg->idle_id != 0) {
+		g_source_remove(arg->idle_id);
+		arg->idle_id = 0;
+	}
+
+	if (search != NULL && search->idle_id != 0) {
+		g_source_remove(search->idle_id);
+		search->idle_id = 0;
+	}
+
+	if (dwarf == NULL && dwfl == NULL && arg == NULL)
 		return;
 
-	dwarf_end(dwarf);
+	if (dwfl != NULL) {
+		dwfl_end(dwfl);
+		dwfl = NULL;
+	}
 	dwarf = NULL;
 
-	gtk_tree_store_clear(arg->main_store);
-	gtk_tree_store_clear(arg->attr_store);
+	if (arg != NULL) {
+		gtk_tree_store_clear(arg->main_store);
+		gtk_tree_store_clear(arg->attr_store);
+		gtk_statusbar_pop(arg->status, arg->status_ctx);
+	}
 
-	gtk_tree_store_clear(GTK_TREE_STORE(gtk_tree_view_get_model(search->result)));
+	if (search != NULL) {
+		gtk_tree_store_clear(GTK_TREE_STORE(gtk_tree_view_get_model(search->result)));
+
+		/* stop and re-enable search */
+		search->on_going = FALSE;
+		search->curr = NULL;
+		g_object_set(search->entry, "editable", TRUE, NULL);
+		gtk_button_set_label(search->button, "Search");
+
+		gtk_statusbar_pop(search->status, search->ctx_id);
+
+		g_free(search->text);
+		search->text = NULL;
+		if (search->patt) {
+			g_pattern_spec_free(search->patt);
+			search->patt = NULL;
+		}
+	}
 
 	g_list_free_full(func_list, destroy_item);
 	g_list_free_full(var_list, destroy_item);
 	func_list = NULL;
+	func_first = NULL;
 	var_list = NULL;
+	var_first = NULL;
 
-	g_hash_table_destroy(die_map);
-	die_map = NULL;
-
-	/* stop and re-enable search */
-	search->on_going = FALSE;
-	g_object_set(search->entry, "editable", TRUE, NULL);
-	gtk_button_set_label(search->button, "Search");
-
-	gtk_statusbar_pop(arg->status, arg->status_ctx);
-	gtk_statusbar_pop(search->status, search->ctx_id);
-
-	g_free(search->text);
-	search->text = NULL;
-	if (search->patt) {
-		g_pattern_spec_free(search->patt);
-		search->patt = NULL;
+	if (die_map != NULL) {
+		g_hash_table_destroy(die_map);
+		die_map = NULL;
 	}
 
-	g_free(arg->filename);
-	g_free(arg);
+	if (arg != NULL) {
+		if (arg->walk_stack)
+			g_array_free(arg->walk_stack, TRUE);
+		g_free(arg->filename);
+		g_free(arg);
+		arg = NULL;
+	}
 }
 
 static void show_warning(GtkWidget *parent, const char *fmt, ...)
@@ -231,7 +279,7 @@ static char *print_block(Dwarf_Block *block)
 {
 	int i;
 	int len = block->length;
-	char *result = g_malloc(len * 3 + 1);
+	char *result = g_malloc0(len * 3 + 1);
 
 	for (i = 0; i < len; i++) {
 		snprintf(&result[i * 3], 4, "%02x ", block->data[i]);
@@ -240,23 +288,26 @@ static char *print_block(Dwarf_Block *block)
 	return result;
 }
 
-long read_sleb128(unsigned char *data, int *nbytes)
+static long read_sleb128(const unsigned char *data, int max_bytes, int *nbytes)
 {
-	int n = 1;
-	long val = *data & 0x7f;
+	int n = 0;
+	unsigned long val = 0;
+	unsigned char byte = 0;
 
-	while (*data & 0x80) {
-		data++;
-
-		val |= ((unsigned long)(*data & 0x7f) << (7 * n));
+	while (n < max_bytes) {
+		byte = data[n];
+		if (n * 7 < 64)
+			val |= ((unsigned long)(byte & 0x7f) << (7 * n));
 		n++;
+		if ((byte & 0x80) == 0)
+			break;
 	}
 
-	if (val & (1UL << (7 * n - 1)))
-		val |= (-1UL << (7 * n));  /* sign extension */
+	if (n > 0 && (n * 7) < 64 && (byte & 0x40))
+		val |= (~0UL << (7 * n));  /* sign extension */
 
 	*nbytes = n;
-	return val;
+	return (long)val;
 }
 
 static const char *get_regname(int regno)
@@ -298,87 +349,82 @@ static char *print_exprloc(Dwarf_Block *block)
 {
 	int i, n, k;
 	int len = block->length;
-	int pos = 0;
-	int size = 4096;
-	char *result = g_malloc(size);
+	GString *result = g_string_new(NULL);
 	long sarg;
 	unsigned long uarg;
 
 	for (i = 0; i < len; i++) {
 		switch (block->data[i]) {
 		case 0x03:
+			if (i + 1 + (int)sizeof(uarg) > len) {
+				g_string_append_printf(result, "%02x ", block->data[i]);
+				break;
+			}
 			memcpy(&uarg, block->data + i + 1, sizeof(uarg));
-			pos += snprintf(result + pos, size - pos, "03 ");
-			for (k = 0; k < sizeof(uarg); k++)
-				pos += snprintf(result + pos, size - pos,
-						"%02x ", block->data[i + k + 1]);
-			pos += snprintf(result + pos, size - pos,
-					"(addr %#lx) ", uarg);
-			i += sizeof(uarg);
+			g_string_append(result, "03 ");
+			for (k = 0; k < (int)sizeof(uarg); k++)
+				g_string_append_printf(result, "%02x ",
+						       block->data[i + k + 1]);
+			g_string_append_printf(result, "(addr %#lx) ", uarg);
+			i += (int)sizeof(uarg);
 			break;
 		case 0x06:
-			pos += snprintf(result + pos, size - pos,
-					"06 (deref) ");
+			g_string_append(result, "06 (deref) ");
 			break;
 		case 0x30 ... 0x4f:
-			pos += snprintf(result + pos, size - pos,
-					"%02x (literal %d) ", block->data[i],
-					block->data[i] - 0x30);
+			g_string_append_printf(result, "%02x (literal %d) ",
+					       block->data[i],
+					       block->data[i] - 0x30);
 			break;
 		case 0x50 ... 0x6f:
-			pos += snprintf(result + pos, size - pos,
-					"%02x (reg%d: %s) ", block->data[i],
-					block->data[i] - 0x50,
-					get_regname(block->data[i] - 0x50));
+			g_string_append_printf(result, "%02x (reg%d: %s) ",
+					       block->data[i],
+					       block->data[i] - 0x50,
+					       get_regname(block->data[i] - 0x50));
 			break;
 		case 0x70 ... 0x8f:
-			sarg = read_sleb128(block->data + i + 1, &n);
-			pos += snprintf(result + pos, size - pos,
-					"%02x ", block->data[i]);
+			sarg = read_sleb128(block->data + i + 1, len - i - 1, &n);
+			g_string_append_printf(result, "%02x ", block->data[i]);
 			for (k = 0; k < n; k++)
-				pos += snprintf(result + pos, size - pos,
-						"%02x ", block->data[i + k + 1]);
-			pos += snprintf(result + pos, size - pos,
-					"(%s%+ld) ", get_regname(block->data[i] - 0x70), sarg);
+				g_string_append_printf(result, "%02x ",
+						       block->data[i + k + 1]);
+			g_string_append_printf(result, "(%s%+ld) ",
+					       get_regname(block->data[i] - 0x70), sarg);
 			i += n;
 			break;
 		case 0x91:
-			sarg = read_sleb128(block->data + i + 1, &n);
-			pos += snprintf(result + pos, size - pos, "91 ");
+			sarg = read_sleb128(block->data + i + 1, len - i - 1, &n);
+			g_string_append(result, "91 ");
 			for (k = 0; k < n; k++)
-				pos += snprintf(result + pos, size - pos,
-						"%02x ", block->data[i + k + 1]);
-			pos += snprintf(result + pos, size - pos,
-					"(fbreg%+ld) ", sarg);
+				g_string_append_printf(result, "%02x ",
+						       block->data[i + k + 1]);
+			g_string_append_printf(result, "(fbreg%+ld) ", sarg);
 			i += n;
 			break;
 		case 0x96:
-			pos += snprintf(result + pos, size - pos,
-					"96 (nop) ");
+			g_string_append(result, "96 (nop) ");
 			break;
 		case 0x9c:
-			pos += snprintf(result + pos, size - pos,
-					"9c (cfa) ");
+			g_string_append(result, "9c (cfa) ");
 			break;
 		default:
-			pos += snprintf(result + pos, size - pos,
-					"%02x ", block->data[i]);
+			g_string_append_printf(result, "%02x ", block->data[i]);
 			break;
 		}
 	}
 
-	return result;
+	return g_string_free(result, FALSE);
 }
 
 static char *print_file_name(Dwarf_Die *die, int idx)
 {
 	Dwarf_Files *files;
 	const gchar *dir_prefix = NULL;
-	Dwarf_Word file_idx;
 	Dwarf_Attribute attr;
 	Dwarf_Die cudie;
 
-	dwarf_diecu(die, &cudie, NULL, NULL);
+	if (dwarf_diecu(die, &cudie, NULL, NULL) == NULL)
+		return g_strdup_printf("Unknown file: %d", idx);
 
 	if (dwarf_attr(&cudie, DW_AT_comp_dir, &attr))
 		dir_prefix = dwarf_formstring(&attr);
@@ -387,7 +433,10 @@ static char *print_file_name(Dwarf_Die *die, int idx)
 		const gchar *short_name = NULL;
 		const gchar *full_path = dwarf_filesrc(files, idx, NULL, NULL);
 
-		if (g_str_has_prefix(full_path, dir_prefix)) {
+		if (full_path == NULL)
+			return g_strdup_printf("Unknown file: %d", idx);
+
+		if (dir_prefix && g_str_has_prefix(full_path, dir_prefix)) {
 			short_name = full_path + strlen(dir_prefix);
 			while (*short_name == '/')
 				short_name++;
@@ -396,63 +445,71 @@ static char *print_file_name(Dwarf_Die *die, int idx)
 		return g_strdup(short_name ?: full_path);
 	}
 	else
-		return g_strdup_printf("Unknown file: %d\n", idx);
+		return g_strdup_printf("Unknown file: %d", idx);
 }
 
 static char *print_addr_ranges(Dwarf_Die *die)
 {
 	ptrdiff_t offset = 0;
 	Dwarf_Addr base, start, end;
-	char *result = NULL;
+	GString *result = NULL;
 
 	while ((offset = dwarf_ranges(die, offset, &base, &start, &end)) > 0) {
-		result = g_strdup_printf("%s%s[%lx,%lx)", result ?: "",
-					 result ? ", " : "", start, end);
+		if (result == NULL)
+			result = g_string_new(NULL);
+		else
+			g_string_append(result, ", ");
+		g_string_append_printf(result, "[%lx,%lx)", start, end);
 	}
 
-	return result;
+	return result ? g_string_free(result, FALSE) : NULL;
 }
 
 static char *die_location(Dwarf_Die *die)
 {
 	gchar *file = NULL;
+	gchar *res;
 	gint line = 0;
 
 	if (dwarf_hasattr(die, DW_AT_decl_file) || dwarf_hasattr(die, DW_AT_call_file)) {
 		Dwarf_Die cudie;
-		Dwarf_Word file_idx;
+		Dwarf_Word file_idx = 0;
 		Dwarf_Attribute attr;
 
-		dwarf_diecu(die, &cudie, NULL, NULL);
-
-		if (dwarf_attr(die, DW_AT_decl_file, &attr) == NULL)
-			dwarf_attr(die, DW_AT_call_file, &attr);
-
-		dwarf_formudata(&attr, &file_idx);
-		file = print_file_name(&cudie, file_idx);
+		if (dwarf_diecu(die, &cudie, NULL, NULL) != NULL) {
+			if (dwarf_attr(die, DW_AT_decl_file, &attr) != NULL ||
+			    dwarf_attr(die, DW_AT_call_file, &attr) != NULL) {
+				if (dwarf_formudata(&attr, &file_idx) == 0)
+					file = print_file_name(&cudie, file_idx);
+			}
+		}
 	}
 	if (dwarf_hasattr(die, DW_AT_decl_line) || dwarf_hasattr(die, DW_AT_call_line)) {
-		Dwarf_Word lineno;
+		Dwarf_Word lineno = 0;
 		Dwarf_Attribute attr;
 
-		if (dwarf_attr(die, DW_AT_decl_line, &attr) == NULL)
-			dwarf_attr(die, DW_AT_call_line, &attr);
-
-		dwarf_formudata(&attr, &lineno);
-		line = lineno;
+		if (dwarf_attr(die, DW_AT_decl_line, &attr) != NULL ||
+		    dwarf_attr(die, DW_AT_call_line, &attr) != NULL) {
+			if (dwarf_formudata(&attr, &lineno) == 0)
+				line = lineno;
+		}
 	}
 
-	return g_strdup_printf(" in %s:%d", file ?: "(unknown)", line);
+	res = g_strdup_printf(" in %s:%d", file ?: "(unknown)", line);
+	g_free(file);
+	return res;
 }
 
-static char *type_name(Dwarf_Die *die)
+static char *type_name_depth(Dwarf_Die *die, int depth)
 {
 	char *type = NULL;
 	char *name = NULL;
 	int tag = dwarf_tag(die);
-	Dwarf_Off off;
 	Dwarf_Die ref;
 	Dwarf_Attribute attr;
+
+	if (depth > 32)
+		return g_strdup("...");
 
 	if (dwarf_hasattr(die, DW_AT_name))
 		name = (char *)dwarf_diename(die);
@@ -487,7 +544,8 @@ static char *type_name(Dwarf_Die *die)
 	if (!dwarf_hasattr(die, DW_AT_type))
 		return g_strdup_printf("no type");
 
-	dwarf_attr(die, DW_AT_type, &attr);
+	if (dwarf_attr(die, DW_AT_type, &attr) == NULL)
+		return g_strdup_printf("no type");
 
 	switch (dwarf_whatform(&attr)) {
 	case DW_FORM_ref1:
@@ -499,12 +557,12 @@ static char *type_name(Dwarf_Die *die)
 	case DW_FORM_ref_sig8:
 	case DW_FORM_GNU_ref_alt:
 		if (dwarf_formref_die(&attr, &ref)) {
-			name = type_name(&ref);
+			name = type_name_depth(&ref, depth + 1);
 			break;
 		}
-		/* fall through */;
+		/* fall through */
 	default:
-		name = strdup("");
+		name = g_strdup("");
 		break;
 	}
 
@@ -534,8 +592,13 @@ static char *type_name(Dwarf_Die *die)
 		break;
 	}
 
-	free(name);
+	g_free(name);
 	return type;
+}
+
+static char *type_name(Dwarf_Die *die)
+{
+	return type_name_depth(die, 0);
 }
 
 struct attr_arg {
@@ -552,15 +615,16 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	unsigned form = dwarf_whatform(attr);
 	unsigned long raw_value = 0;
 	gpointer val_str = NULL;
+	bool flag = false;
 	Dwarf_Block block;
-	Dwarf_Word data;
-	Dwarf_Addr addr;
-	Dwarf_Off off;
+	Dwarf_Word data = 0;
+	Dwarf_Addr addr = 0;
 	Dwarf_Die die;
 
 	switch (form) {
 	case DW_FORM_flag:
-		raw_value = *attr->valp;
+		if (dwarf_formflag(attr, &flag) == 0)
+			raw_value = flag ? 1 : 0;
 		val_str = g_strdup_printf("%s", raw_value ? "True" : "False");
 		break;
 	case DW_FORM_flag_present:
@@ -568,8 +632,6 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 		val_str = g_strdup("True");
 		break;
 	case DW_FORM_string:
-		val_str = g_strdup(attr->valp);
-		break;
 	case DW_FORM_strp:
 	case DW_FORM_GNU_strp_alt:
 		val_str = g_strdup(dwarf_formstring(attr));
@@ -581,8 +643,8 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	case DW_FORM_sdata:
 	case DW_FORM_udata:
 	case DW_FORM_sec_offset:
-		dwarf_formudata(attr, &data);
-		raw_value = data;
+		if (dwarf_formudata(attr, &data) == 0)
+			raw_value = data;
 		if (name == DW_AT_decl_file || name == DW_AT_call_file)
 			val_str = print_file_name(arg->diep, raw_value);
 		else if (name == DW_AT_decl_line || name == DW_AT_call_line)
@@ -601,16 +663,17 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	case DW_FORM_block4:
 	case DW_FORM_block:
 	case DW_FORM_exprloc:
-		dwarf_formblock(attr, &block);
-		raw_value = block.length;
-		if (form == DW_FORM_exprloc)
-			val_str = print_exprloc(&block);
-		else
-			val_str = print_block(&block);
+		if (dwarf_formblock(attr, &block) == 0) {
+			raw_value = block.length;
+			if (form == DW_FORM_exprloc)
+				val_str = print_exprloc(&block);
+			else
+				val_str = print_block(&block);
+		}
 		break;
 	case DW_FORM_addr:
-		dwarf_formaddr(attr, &addr);
-		raw_value = addr;
+		if (dwarf_formaddr(attr, &addr) == 0)
+			raw_value = addr;
 		val_str = g_strdup_printf("%#lx", raw_value);
 		break;
 	case DW_FORM_ref1:
@@ -621,19 +684,17 @@ static int attr_callback(Dwarf_Attribute *attr, void *_arg)
 	case DW_FORM_ref_addr:
 	case DW_FORM_ref_sig8:
 	case DW_FORM_GNU_ref_alt:
-		if (dwarf_formref(attr, &off) < 0) {
+		if (dwarf_formref_die(attr, &die) == NULL) {
 			val_str = g_strdup("cannot get ref");
 			break;
 		}
-		raw_value = off;
-
-		dwarf_formref_die(attr, &die);
+		raw_value = dwarf_dieoffset(&die);
 
 		if (name == DW_AT_type) {
 			char *type = type_name(&die);
 
 			val_str = g_strdup_printf("%#lx (%s)", raw_value, type);
-			free(type);
+			g_free(type);
 		}
 		else if (dwarf_diename(&die)) {
 			val_str = g_strdup_printf("%#lx (%s)", raw_value,
@@ -660,18 +721,29 @@ static void on_cursor_changed(GtkTreeView *view, gpointer data)
 	GtkTreeModel *attr_model = gtk_tree_view_get_model(attr_view);
 	GtkTreeIter iter;
 	GValue val = G_VALUE_INIT;
+	const char *off_str;
 	Dwarf_Off off;
 	Dwarf_Die die;
 	struct attr_arg arg = {
 		.diep = &die,
 		.store = GTK_TREE_STORE(attr_model),
 	};
-	char buf[32];
+
+	if (dwarf == NULL)
+		return;
 
 	GtkTreeSelection *selection = gtk_tree_view_get_selection(view);
-	gtk_tree_selection_get_selected(selection, NULL, &iter);
+	if (!gtk_tree_selection_get_selected(selection, NULL, &iter))
+		return;
+
 	gtk_tree_model_get_value(main_model, &iter, 0, &val);
-	off = strtoul(g_value_get_string(&val), NULL, 0);
+	off_str = g_value_get_string(&val);
+	if (off_str == NULL || *off_str == '\0') {
+		g_value_unset(&val);
+		gtk_tree_store_clear(arg.store);
+		return;
+	}
+	off = strtoul(off_str, NULL, 0);
 	g_value_unset(&val);
 
 	if (dwarf_offdie(dwarf, off, &die) == NULL) {
@@ -705,16 +777,26 @@ static int do_search(struct search_status *search, struct search_item *item)
 	GtkTreeModel *main_model = gtk_tree_view_get_model(search->main_view);
 	GtkTreeIter iter, main_iter;
 	GValue val = G_VALUE_INIT;
+	const char *off_str;
 	Dwarf_Off off;
 	Dwarf_Die die;
 	gchar *location;
 
+	if (dwarf == NULL)
+		return -1;
+
 	if (!g_pattern_match_string(search->patt, item->name))
 		return 0;
 
-	gtk_tree_model_get_iter(main_model, &main_iter, item->path);
+	if (!gtk_tree_model_get_iter(main_model, &main_iter, item->path))
+		return -1;
 	gtk_tree_model_get_value(main_model, &main_iter, 0, &val);
-	off = strtoul(g_value_get_string(&val), NULL, 0);
+	off_str = g_value_get_string(&val);
+	if (off_str == NULL || *off_str == '\0') {
+		g_value_unset(&val);
+		return -1;
+	}
+	off = strtoul(off_str, NULL, 0);
 	g_value_unset(&val);
 
 	if (dwarf_offdie(dwarf, off, &die) == NULL)
@@ -739,26 +821,23 @@ static int do_search(struct search_status *search, struct search_item *item)
 	return 0;
 }
 
-static guint search_handler(void *arg)
+static gboolean search_handler(gpointer _arg)
 {
-	struct search_status *search = arg;
+	struct search_status *search = _arg;
+	struct search_item *item = NULL;
 	int count = 0;
 	GList *curr = search->curr;
 
-	if (!search->on_going)
-		return FALSE;
+	if (!search->on_going || dwarf == NULL) {
+		search->idle_id = 0;
+		return G_SOURCE_REMOVE;
+	}
 
 	while (curr) {
-		struct search_item *item = curr->data;
+		item = curr->data;
 
-		if (do_search(search, item) < 0) {
-			char tmp[1024];
-
-err:
-			g_snprintf(tmp, sizeof(tmp), "Failed (at %s).", item->name);
-			stop_search(search, tmp);
-			return FALSE;
-		}
+		if (do_search(search, item) < 0)
+			goto err;
 
 		curr = g_list_previous(curr);
 
@@ -772,7 +851,7 @@ err:
 	}
 
 	while (curr) {
-		struct search_item *item = curr->data;
+		item = curr->data;
 
 		if (do_search(search, item) < 0)
 			goto err;
@@ -790,14 +869,35 @@ out:
 		char tmp[1024];
 
 		g_snprintf(tmp, sizeof(tmp), "Done (%d found).", search->found);
+		search->idle_id = 0;
 		stop_search(search, tmp);
+		return G_SOURCE_REMOVE;
 	}
 
-	return curr != NULL;
+	return G_SOURCE_CONTINUE;
+
+err:
+	{
+		char tmp[1024];
+
+		g_snprintf(tmp, sizeof(tmp), "Failed (at %s).",
+			   item && item->name ? item->name : "unknown");
+		search->idle_id = 0;
+		stop_search(search, tmp);
+		return G_SOURCE_REMOVE;
+	}
 }
 
 static void start_search(struct search_status *search, const gchar *text)
 {
+	if (dwarf == NULL)
+		return;
+
+	if (search->idle_id != 0) {
+		g_source_remove(search->idle_id);
+		search->idle_id = 0;
+	}
+
 	/* delete previous result */
 	gtk_tree_store_clear(GTK_TREE_STORE(gtk_tree_view_get_model(search->result)));
 	search->found = 0;
@@ -821,17 +921,22 @@ static void start_search(struct search_status *search, const gchar *text)
 	search->with_decl = gtk_toggle_button_get_active(search->decl);
 
 	search->on_going = TRUE;
-	g_idle_add((GSourceFunc)search_handler, search);
+	search->idle_id = g_idle_add(search_handler, search);
 }
 
 static void stop_search(struct search_status *search, const gchar *msg)
 {
+	if (search->idle_id != 0) {
+		g_source_remove(search->idle_id);
+		search->idle_id = 0;
+	}
+
 	search->on_going = FALSE;
 	g_object_set(search->entry, "editable", TRUE, NULL);
 	gtk_button_set_label(search->button, "Search");
 
 	g_snprintf(search->msgbuf, sizeof(search->msgbuf), "Searching '%s' ... %s",
-		   search->text, msg);
+		   search->text ?: "", msg);
 
 	gtk_statusbar_pop(search->status, search->ctx_id);
 	gtk_statusbar_push(search->status, search->ctx_id, search->msgbuf);
@@ -849,6 +954,9 @@ static void on_search_button(GtkButton *button, gpointer data)
 	const gchar *text;
 
 	if (!search->on_going) {
+		if (dwarf == NULL)
+			return;
+
 		/* at least one of the check boxes should be set */
 		if (!gtk_toggle_button_get_active(search->func) &&
 		    !gtk_toggle_button_get_active(search->var))
@@ -876,10 +984,14 @@ static void on_search_result(GtkTreeView *view, GtkTreePath *path,
 	GValue val = G_VALUE_INIT;
 	gboolean expanded;
 
-	gtk_tree_model_get_iter(model, &iter, path);
+	if (!gtk_tree_model_get_iter(model, &iter, path))
+		return;
 	gtk_tree_model_get_value(model, &iter, 2, &val);
 	main_path = g_value_get_pointer(&val);
 	g_value_unset(&val);
+
+	if (main_path == NULL)
+		return;
 
 	expanded = gtk_tree_view_row_expanded(main_view, main_path);
 
@@ -895,7 +1007,7 @@ static void on_search_result(GtkTreeView *view, GtkTreePath *path,
 
 static void setup_search_status(GtkBuilder *builder)
 {
-	search = g_malloc(sizeof(*search));
+	search = g_malloc0(sizeof(*search));
 
 	search->on_going = FALSE;
 	search->text = NULL;
@@ -938,11 +1050,16 @@ static void on_file_open(GtkMenuItem *menu, gpointer *window)
 	filename = gtk_file_chooser_get_filename(chooser);
 	g_object_unref(native);
 
+	if (filename == NULL)
+		return;
+
 	close_dwarf_file();
 	res = open_dwarf_file(filename);
-	if (res != 0)
+	if (res != 0) {
 		show_warning(GTK_WIDGET(window), "Error: %s: %s\n",
 			     filename, dwarf_errmsg(res));
+		g_free(filename);
+	}
 	else
 		add_contents(builder, filename);
 }
@@ -969,20 +1086,28 @@ static gboolean on_attr_press(GtkWidget *widget, GdkEvent *event, gpointer data)
 	if (event->button.type != GDK_2BUTTON_PRESS)
 		return FALSE;
 
+	if (die_map == NULL)
+		return FALSE;
+
 	gtk_tree_view_get_cursor(view, &path, NULL);
 	if (path == NULL)
 		return FALSE;
 
-	gtk_tree_model_get_iter(model, &iter, path);
+	if (!gtk_tree_model_get_iter(model, &iter, path)) {
+		gtk_tree_path_free(path);
+		return FALSE;
+	}
 
 	gtk_tree_model_get_value(model, &iter, 1, &val);
 	type = g_value_get_string(&val);
-	if (!strncmp(type, "ref", 3))
+	if (type != NULL && !strncmp(type, "ref", 3))
 		ref = TRUE;
 	g_value_unset(&val);
 
-	if (!ref)
+	if (!ref) {
+		gtk_tree_path_free(path);
 		return FALSE;
+	}
 
 	gtk_tree_model_get_value(model, &iter, 2, &val);
 	off = g_value_get_ulong(&val);
@@ -990,7 +1115,7 @@ static gboolean on_attr_press(GtkWidget *widget, GdkEvent *event, gpointer data)
 
 	gtk_tree_path_free(path);
 
-	path = g_hash_table_lookup(die_map, (void *)off);
+	path = g_hash_table_lookup(die_map, (void *)(uintptr_t)off);
 	if (path == NULL)
 		return FALSE;
 
@@ -1028,14 +1153,13 @@ static void add_gtk_callbacks(GtkBuilder *builder)
 	setup_search_status(builder);
 }
 
-static const char *die_name(Dwarf_Die *die)
+static gchar *die_name(Dwarf_Die *die)
 {
-	Dwarf_Off off;
 	Dwarf_Die pos = *die;
 	Dwarf_Die origin;
 	Dwarf_Attribute attr;
-	const char *name;
-	static char buf[4096];
+	char buf[4096];
+	int depth;
 
 	switch (dwarf_tag(die)) {
 	case DW_TAG_structure_type:
@@ -1057,119 +1181,143 @@ static const char *die_name(Dwarf_Die *die)
 		break;
 	}
 
-	while (true) {
-		if (dwarf_attr(&pos, DW_AT_name, &attr))
-			return dwarf_formstring(&attr);
+	for (depth = 0; depth < 32; depth++) {
+		if (dwarf_attr(&pos, DW_AT_name, &attr)) {
+			const char *name = dwarf_formstring(&attr);
+
+			return g_strdup(name ?: "(no name)");
+		}
 		/* use linkage name only if it can demangle the name */
 		if (dwarf_attr(&pos, DW_AT_linkage_name, &attr) && demangler_enabled()) {
-			demangle(dwarf_formstring(&attr), buf, sizeof(buf));
-			return buf;
+			const char *linkage = dwarf_formstring(&attr);
+
+			if (linkage != NULL) {
+				demangle(linkage, buf, sizeof(buf));
+				return g_strdup(buf);
+			}
 		}
 
 		if (dwarf_attr(&pos, DW_AT_abstract_origin, &attr) == NULL &&
 		    dwarf_attr(&pos, DW_AT_specification, &attr) == NULL &&
 		    dwarf_attr(&pos, DW_AT_import, &attr) == NULL)
-			goto out;
+			break;
 
 		if (dwarf_formref_die(&attr, &origin) == NULL)
-			goto out;
+			break;
 
 		pos = origin;
 	}
-out:
-	return "(no name)";
+
+	return g_strdup("(no name)");
 }
 
-static void walk_die(Dwarf_Die *root, struct content_arg *arg, GtkTreeIter *parent, int level)
+static void add_one_die(struct content_arg *arg, Dwarf_Die *die,
+			GtkTreeIter *parent, GtkTreeIter *out_iter)
 {
-	GtkTreeIter iter;
 	GtkTreePath *path;
-	Dwarf_Die next, *die = &next;
+	int tag = dwarf_tag(die);
+	Dwarf_Off die_off = dwarf_dieoffset(die);
+	gchar *name = die_name(die);
+	const gchar *display_name = name ?: "(no name)";
+	gchar *markup = NULL;
+	char buf[32];
 
-	*die = *root;
-	while (dwarf != NULL) {
-		int tag = dwarf_tag(die);
-		const gchar *name = die_name(die) ?: "no name";
-		gchar *markup = NULL;
-		char buf[32];
+	if (dwarf_hasattr(die, DW_AT_declaration) || tag == DW_TAG_imported_declaration) {
+		const char *decl = "(decl)";
 
-		if ((++arg->count % 100) == 0) {
-			if (gtk_events_pending())
-				gtk_main_iteration();
+		if (tag == DW_TAG_imported_declaration)
+			decl = "";
 
-			gtk_statusbar_pop(arg->status, arg->status_ctx);
-			g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Opening %s ... (%lu/%lu)",
-				   arg->filename, dwarf_dieoffset(die), arg->total_size);
-			gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
+		markup = g_strdup_printf("<span foreground=\"grey\">%s %s</span>",
+					 dwarview_tag_name(tag), decl);
+	}
+
+	snprintf(buf, sizeof(buf), "%#lx", die_off);
+	gtk_tree_store_append(arg->main_store, out_iter, parent);
+	gtk_tree_store_set(arg->main_store, out_iter, 0, buf,
+			   1, markup ?: dwarview_tag_name(tag),
+			   2, display_name, -1);
+	g_free(markup);
+
+	path = gtk_tree_model_get_path(GTK_TREE_MODEL(arg->main_store), out_iter);
+	g_hash_table_replace(die_map, (void *)(uintptr_t)die_off, path);
+
+	/* currently function and variable type can be searched */
+	switch (tag) {
+	case DW_TAG_subprogram:
+	case DW_TAG_inlined_subroutine:
+	case DW_TAG_entry_point:
+		if (g_strcmp0(display_name, "(no name)")) {
+			struct search_item *item = g_malloc(sizeof(*item));
+			bool is_first = (func_list == NULL);
+
+			item->name = g_strdup(display_name);
+			item->path = gtk_tree_path_copy(path);
+			func_list = g_list_prepend(func_list, item);
+
+			if (is_first)
+				func_first = func_list;
 		}
+		break;
+	case DW_TAG_variable:
+	case DW_TAG_constant:
+		if (g_strcmp0(display_name, "(no name)")) {
+			struct search_item *item = g_malloc(sizeof(*item));
+			bool is_first = (var_list == NULL);
 
-		if (dwarf_hasattr(die, DW_AT_declaration) || tag == DW_TAG_imported_declaration) {
-			const char *decl = "(decl)";
+			item->name = g_strdup(display_name);
+			item->path = gtk_tree_path_copy(path);
+			var_list = g_list_prepend(var_list, item);
 
-			if (tag == DW_TAG_imported_declaration)
-				decl = "";
-
-			markup = g_strdup_printf("<span foreground=\"grey\">%s %s</span>",
-						 dwarview_tag_name(tag), decl, -1);
+			if (is_first)
+				var_first = var_list;
 		}
+		break;
+	default:
+		break;
+	}
 
-		snprintf(buf, sizeof(buf), "%#lx", dwarf_dieoffset(die));
-		gtk_tree_store_append(arg->main_store, &iter, parent);
-		gtk_tree_store_set(arg->main_store, &iter, 0, buf,
-				   1, markup ?: dwarview_tag_name(tag),
-				   2, name, -1);
-		g_free(markup);
+	g_free(name);
+	arg->last_off = die_off;
+	arg->count++;
+}
 
-		path = gtk_tree_model_get_path(GTK_TREE_MODEL(arg->main_store), &iter);
-		g_hash_table_insert(die_map, (void *)dwarf_dieoffset(die), path);
-
-		/* currently function and variable type can be searched */
-		switch (tag) {
-		case DW_TAG_subprogram:
-		case DW_TAG_inlined_subroutine:
-		case DW_TAG_entry_point:
-			if (g_strcmp0(name, "(no name)")) {
-				struct search_item *item = g_malloc(sizeof(*item));
-				bool is_first = (func_list == NULL);
-
-				item->name = g_strdup(name);
-				item->path = path;
-				func_list = g_list_prepend(func_list, item);
-
-				if (is_first)
-					func_first = func_list;
-			}
-			break;
-		case DW_TAG_variable:
-		case DW_TAG_constant:
-			if (g_strcmp0(name, "(no name)")) {
-				struct search_item *item = g_malloc(sizeof(*item));
-				bool is_first = (var_list == NULL);
-
-				item->name = g_strdup(name);
-				item->path = path;
-				var_list = g_list_prepend(var_list, item);
-
-				if (is_first)
-					var_first = var_list;
-			}
-			break;
-		default:
-			break;
-		}
-
-		if (dwarf_haschildren(die)) {
-			Dwarf_Die child;
-
-			if (dwarf_child(die, &child) == 0)
-				walk_die(&child, arg, &iter, level + 1);
-		}
-
-		if (level == 1)
-			break;
-
-		if (dwarf_siblingof(die, &next) != 0)
-			break;
+static GtkTreeIter *cu_child_parent(struct content_arg *arg, int tag)
+{
+	switch (tag) {
+	case DW_TAG_subprogram:
+	case DW_TAG_inlined_subroutine:
+	case DW_TAG_entry_point:
+		return &arg->func;
+	case DW_TAG_base_type:
+	case DW_TAG_array_type:
+	case DW_TAG_class_type:
+	case DW_TAG_enumeration_type:
+	case DW_TAG_pointer_type:
+	case DW_TAG_reference_type:
+	case DW_TAG_string_type:
+	case DW_TAG_structure_type:
+	case DW_TAG_subroutine_type:
+	case DW_TAG_union_type:
+	case DW_TAG_set_type:
+	case DW_TAG_subrange_type:
+	case DW_TAG_const_type:
+	case DW_TAG_file_type:
+	case DW_TAG_packed_type:
+	case DW_TAG_thrown_type:
+	case DW_TAG_volatile_type:
+	case DW_TAG_restrict_type:
+	case DW_TAG_interface_type:
+	case DW_TAG_unspecified_type:
+	case DW_TAG_shared_type:
+	case DW_TAG_ptr_to_member_type:
+	case DW_TAG_rvalue_reference_type:
+	case DW_TAG_typedef:
+		return &arg->type;
+	case DW_TAG_variable:
+		return &arg->vars;
+	default:
+		return &arg->misc;
 	}
 }
 
@@ -1182,111 +1330,136 @@ static void destroy_item(gpointer data)
 	g_free(item);
 }
 
-static guint add_die_content(void *_arg)
+#define MAX_LOAD_BATCH  200
+
+static gboolean add_die_content(gpointer _arg)
 {
 	struct content_arg *arg = _arg;
 	GtkTreeStore *main_store = arg->main_store;
-	GtkTreeIter iter, func, vars, type, misc;
-	Dwarf_Off off = arg->off;
-	Dwarf_Off next;
-	Dwarf_Die die, child;
-	size_t sz;
-	char buf[32];
+	int processed = 0;
 
-	if (dwarf_nextcu(dwarf, off, &next, &sz, NULL, NULL, NULL)) {
-		gtk_statusbar_pop(arg->status, arg->status_ctx);
-		g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Opening %s ... Done!", arg->filename);
-		gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
-		return FALSE;
+	if (dwarf == NULL) {
+		arg->idle_id = 0;
+		return G_SOURCE_REMOVE;
 	}
 
-	if (dwarf_offdie(dwarf, off + sz, &die) == NULL) {
-		g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Error: cannot find offset %lx for %s",
-			   off + sz, arg->filename);
-		gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
-		return FALSE;
-	}
+	while (processed < MAX_LOAD_BATCH) {
+		if (arg->walk_stack->len > 0) {
+			guint top = arg->walk_stack->len - 1;
+			struct die_walk_frame frame =
+				g_array_index(arg->walk_stack, struct die_walk_frame, top);
+			GtkTreeIter iter;
 
-	snprintf(buf, sizeof(buf), "%#lx", off + sz);
-	gtk_tree_store_append(main_store, &iter, NULL);
-	gtk_tree_store_set(main_store, &iter, 0, buf,
-			   1, dwarview_tag_name(dwarf_tag(&die)),
-			   2, dwarf_diename(&die), -1);
+			g_array_set_size(arg->walk_stack, top);
+			add_one_die(arg, &frame.die, &frame.parent, &iter);
+			processed++;
 
-	g_hash_table_insert(die_map, (void *)(off + sz),
-			    gtk_tree_model_get_path(GTK_TREE_MODEL(main_store), &iter));
+			/* Push sibling before child so LIFO traversal preserves pre-order. */
+			if (frame.level > 1) {
+				Dwarf_Die sibling;
 
-	gtk_tree_store_append(main_store, &func, &iter);
-	gtk_tree_store_set(main_store, &func, 0, "", 1, "meta", 2, "functions", -1);
-	gtk_tree_store_append(main_store, &vars, &iter);
-	gtk_tree_store_set(main_store, &vars, 0, "", 1, "meta", 2, "variables", -1);
-	gtk_tree_store_append(main_store, &type, &iter);
-	gtk_tree_store_set(main_store, &type, 0, "", 1, "meta", 2, "types", -1);
-	gtk_tree_store_append(main_store, &misc, &iter);
-	gtk_tree_store_set(main_store, &misc, 0, "", 1, "meta", 2, "others", -1);
+				if (dwarf_siblingof(&frame.die, &sibling) == 0) {
+					struct die_walk_frame sib_frame = {
+						.die = sibling,
+						.parent = frame.parent,
+						.level = frame.level,
+					};
+					g_array_append_val(arg->walk_stack, sib_frame);
+				}
+			}
 
-	arg->off = next;
-	if (dwarf_child(&die, &child) != 0)
-		return TRUE;
+			if (dwarf_haschildren(&frame.die)) {
+				Dwarf_Die child;
 
-	do {
-		GtkTreeIter *parent;
+				if (dwarf_child(&frame.die, &child) == 0) {
+					struct die_walk_frame child_frame = {
+						.die = child,
+						.parent = iter,
+						.level = frame.level + 1,
+					};
+					g_array_append_val(arg->walk_stack, child_frame);
+				}
+			}
+		} else if (arg->has_cu_child) {
+			GtkTreeIter *parent = cu_child_parent(arg, dwarf_tag(&arg->cu_child));
+			struct die_walk_frame frame = {
+				.die = arg->cu_child,
+				.parent = *parent,
+				.level = 1,
+			};
 
-		switch (dwarf_tag(&child)) {
-		case DW_TAG_subprogram:
-		case DW_TAG_inlined_subroutine:
-		case DW_TAG_entry_point:
-			parent = &func;
-			break;
-		case DW_TAG_base_type:
-		case DW_TAG_array_type:
-		case DW_TAG_class_type:
-		case DW_TAG_enumeration_type:
-		case DW_TAG_pointer_type:
-		case DW_TAG_reference_type:
-		case DW_TAG_string_type:
-		case DW_TAG_structure_type:
-		case DW_TAG_subroutine_type:
-		case DW_TAG_union_type:
-		case DW_TAG_set_type:
-		case DW_TAG_subrange_type:
-		case DW_TAG_const_type:
-		case DW_TAG_file_type:
-		case DW_TAG_packed_type:
-		case DW_TAG_thrown_type:
-		case DW_TAG_volatile_type:
-		case DW_TAG_restrict_type:
-		case DW_TAG_interface_type:
-		case DW_TAG_unspecified_type:
-		case DW_TAG_shared_type:
-		case DW_TAG_ptr_to_member_type:
-		case DW_TAG_rvalue_reference_type:
-		case DW_TAG_typedef:
-			parent = &type;
-			break;
-		case DW_TAG_variable:
-			parent = &vars;
-			break;
-		default:
-			parent = &misc;
-			break;
+			g_array_append_val(arg->walk_stack, frame);
+			arg->has_cu_child = (dwarf_siblingof(&arg->cu_child, &arg->cu_child) == 0);
+		} else {
+			GtkTreeIter iter;
+			Dwarf_Off off = arg->off;
+			Dwarf_Off next;
+			Dwarf_Die die;
+			size_t sz;
+			char buf[32];
+
+			if (dwarf_nextcu(dwarf, off, &next, &sz, NULL, NULL, NULL)) {
+				gtk_statusbar_pop(arg->status, arg->status_ctx);
+				g_snprintf(arg->msgbuf, sizeof(arg->msgbuf),
+					   "Opening %s ... Done!", arg->filename);
+				gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
+				arg->idle_id = 0;
+				return G_SOURCE_REMOVE;
+			}
+
+			if (dwarf_offdie(dwarf, off + sz, &die) == NULL) {
+				g_snprintf(arg->msgbuf, sizeof(arg->msgbuf),
+					   "Error: cannot find offset %lx for %s",
+					   off + sz, arg->filename);
+				gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
+				arg->idle_id = 0;
+				return G_SOURCE_REMOVE;
+			}
+
+			snprintf(buf, sizeof(buf), "%#lx", off + sz);
+			gtk_tree_store_append(main_store, &iter, NULL);
+			gtk_tree_store_set(main_store, &iter, 0, buf,
+					   1, dwarview_tag_name(dwarf_tag(&die)),
+					   2, dwarf_diename(&die) ?: "(no name)", -1);
+
+			g_hash_table_replace(die_map, (void *)(uintptr_t)(off + sz),
+					     gtk_tree_model_get_path(GTK_TREE_MODEL(main_store),
+								     &iter));
+
+			gtk_tree_store_append(main_store, &arg->func, &iter);
+			gtk_tree_store_set(main_store, &arg->func, 0, "", 1, "meta", 2, "functions", -1);
+			gtk_tree_store_append(main_store, &arg->vars, &iter);
+			gtk_tree_store_set(main_store, &arg->vars, 0, "", 1, "meta", 2, "variables", -1);
+			gtk_tree_store_append(main_store, &arg->type, &iter);
+			gtk_tree_store_set(main_store, &arg->type, 0, "", 1, "meta", 2, "types", -1);
+			gtk_tree_store_append(main_store, &arg->misc, &iter);
+			gtk_tree_store_set(main_store, &arg->misc, 0, "", 1, "meta", 2, "others", -1);
+
+			arg->off = next;
+			arg->last_off = off + sz;
+			arg->has_cu_child = (dwarf_child(&die, &arg->cu_child) == 0);
+			processed++;
 		}
-
-		walk_die(&child, arg, parent, 1);
 	}
-	while (dwarf_siblingof(&child, &child) == 0);
 
-	return TRUE;
+	gtk_statusbar_pop(arg->status, arg->status_ctx);
+	g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Opening %s ... (%lu/%lu)",
+		   arg->filename, arg->last_off, arg->total_size);
+	gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
+
+	return G_SOURCE_CONTINUE;
 }
 
 static void add_contents(GtkBuilder *builder, char *filename)
 {
-	Elf_Data *data;
+	Elf *elf;
+	Elf_Data *data = NULL;
 
-	arg = g_malloc(sizeof(*arg));
+	arg = g_malloc0(sizeof(*arg));
 	arg->builder = builder;
 	arg->filename = filename;
 	arg->off = 0;
+	arg->walk_stack = g_array_new(FALSE, FALSE, sizeof(struct die_walk_frame));
 
 	arg->main_store = GTK_TREE_STORE(gtk_builder_get_object(builder, "main_store"));
 	arg->attr_store = GTK_TREE_STORE(gtk_builder_get_object(builder, "attr_store"));
@@ -1297,15 +1470,65 @@ static void add_contents(GtkBuilder *builder, char *filename)
 	g_snprintf(arg->msgbuf, sizeof(arg->msgbuf), "Opening %s ...", filename);
 	gtk_statusbar_push(arg->status, arg->status_ctx, arg->msgbuf);
 
-	die_map = g_hash_table_new(g_direct_hash, g_direct_equal);
+	die_map = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
+					(GDestroyNotify)gtk_tree_path_free);
 
-	data = get_elf_secdata(dwarf_getelf(dwarf), ".debug_info");
+	elf = dwarf_getelf(dwarf);
+	if (elf)
+		data = get_elf_secdata(elf, ".debug_info");
 	if (data)
 		arg->total_size = data->d_size;
 	else
 		arg->total_size = -1;  /* XXX */
 
-	g_idle_add((GSourceFunc)add_die_content, arg);
+	arg->idle_id = g_idle_add(add_die_content, arg);
+}
+
+static void cleanup_on_exit(void)
+{
+	if (arg != NULL && arg->idle_id != 0) {
+		g_source_remove(arg->idle_id);
+		arg->idle_id = 0;
+	}
+
+	if (search != NULL && search->idle_id != 0) {
+		g_source_remove(search->idle_id);
+		search->idle_id = 0;
+	}
+
+	if (dwfl != NULL) {
+		dwfl_end(dwfl);
+		dwfl = NULL;
+	}
+	dwarf = NULL;
+
+	g_list_free_full(func_list, destroy_item);
+	g_list_free_full(var_list, destroy_item);
+	func_list = NULL;
+	func_first = NULL;
+	var_list = NULL;
+	var_first = NULL;
+
+	if (die_map != NULL) {
+		g_hash_table_destroy(die_map);
+		die_map = NULL;
+	}
+
+	if (arg != NULL) {
+		if (arg->walk_stack)
+			g_array_free(arg->walk_stack, TRUE);
+		g_free(arg->filename);
+		g_free(arg);
+		arg = NULL;
+	}
+
+	if (search != NULL) {
+		g_free(search->text);
+		if (search->patt)
+			g_pattern_spec_free(search->patt);
+		g_free(search);
+		search = NULL;
+	}
 }
 
 static int try_add_builder(GtkBuilder *builder)
@@ -1387,6 +1610,7 @@ int main(int argc, char *argv[])
 
 	gtk_main();
 
+	cleanup_on_exit();
 	finish_demangler();
 
 	return 0;
