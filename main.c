@@ -64,6 +64,7 @@ struct search_status {
 	bool with_decl;
 	gint found;
 	guint ctx_id;
+	guint idle_id;
 	GList *curr;
 	gchar *text;
 	GPatternSpec *patt;
@@ -151,6 +152,11 @@ error:
 
 static void close_dwarf_file(void)
 {
+	if (search != NULL && search->idle_id != 0) {
+		g_source_remove(search->idle_id);
+		search->idle_id = 0;
+	}
+
 	if (dwarf == NULL && dwfl == NULL)
 		return;
 
@@ -163,30 +169,36 @@ static void close_dwarf_file(void)
 	gtk_tree_store_clear(arg->main_store);
 	gtk_tree_store_clear(arg->attr_store);
 
-	gtk_tree_store_clear(GTK_TREE_STORE(gtk_tree_view_get_model(search->result)));
+	if (search != NULL) {
+		gtk_tree_store_clear(GTK_TREE_STORE(gtk_tree_view_get_model(search->result)));
+
+		/* stop and re-enable search */
+		search->on_going = FALSE;
+		search->curr = NULL;
+		g_object_set(search->entry, "editable", TRUE, NULL);
+		gtk_button_set_label(search->button, "Search");
+
+		gtk_statusbar_pop(search->status, search->ctx_id);
+
+		g_free(search->text);
+		search->text = NULL;
+		if (search->patt) {
+			g_pattern_spec_free(search->patt);
+			search->patt = NULL;
+		}
+	}
 
 	g_list_free_full(func_list, destroy_item);
 	g_list_free_full(var_list, destroy_item);
 	func_list = NULL;
+	func_first = NULL;
 	var_list = NULL;
+	var_first = NULL;
 
 	g_hash_table_destroy(die_map);
 	die_map = NULL;
 
-	/* stop and re-enable search */
-	search->on_going = FALSE;
-	g_object_set(search->entry, "editable", TRUE, NULL);
-	gtk_button_set_label(search->button, "Search");
-
 	gtk_statusbar_pop(arg->status, arg->status_ctx);
-	gtk_statusbar_pop(search->status, search->ctx_id);
-
-	g_free(search->text);
-	search->text = NULL;
-	if (search->patt) {
-		g_pattern_spec_free(search->patt);
-		search->patt = NULL;
-	}
 
 	g_free(arg->filename);
 	g_free(arg);
@@ -724,16 +736,26 @@ static int do_search(struct search_status *search, struct search_item *item)
 	GtkTreeModel *main_model = gtk_tree_view_get_model(search->main_view);
 	GtkTreeIter iter, main_iter;
 	GValue val = G_VALUE_INIT;
+	const char *off_str;
 	Dwarf_Off off;
 	Dwarf_Die die;
 	gchar *location;
 
+	if (dwarf == NULL)
+		return -1;
+
 	if (!g_pattern_match_string(search->patt, item->name))
 		return 0;
 
-	gtk_tree_model_get_iter(main_model, &main_iter, item->path);
+	if (!gtk_tree_model_get_iter(main_model, &main_iter, item->path))
+		return -1;
 	gtk_tree_model_get_value(main_model, &main_iter, 0, &val);
-	off = strtoul(g_value_get_string(&val), NULL, 0);
+	off_str = g_value_get_string(&val);
+	if (off_str == NULL || *off_str == '\0') {
+		g_value_unset(&val);
+		return -1;
+	}
+	off = strtoul(off_str, NULL, 0);
 	g_value_unset(&val);
 
 	if (dwarf_offdie(dwarf, off, &die) == NULL)
@@ -758,26 +780,23 @@ static int do_search(struct search_status *search, struct search_item *item)
 	return 0;
 }
 
-static guint search_handler(void *arg)
+static gboolean search_handler(gpointer _arg)
 {
-	struct search_status *search = arg;
+	struct search_status *search = _arg;
+	struct search_item *item = NULL;
 	int count = 0;
 	GList *curr = search->curr;
 
-	if (!search->on_going)
-		return FALSE;
+	if (!search->on_going || dwarf == NULL) {
+		search->idle_id = 0;
+		return G_SOURCE_REMOVE;
+	}
 
 	while (curr) {
-		struct search_item *item = curr->data;
+		item = curr->data;
 
-		if (do_search(search, item) < 0) {
-			char tmp[1024];
-
-err:
-			g_snprintf(tmp, sizeof(tmp), "Failed (at %s).", item->name);
-			stop_search(search, tmp);
-			return FALSE;
-		}
+		if (do_search(search, item) < 0)
+			goto err;
 
 		curr = g_list_previous(curr);
 
@@ -791,7 +810,7 @@ err:
 	}
 
 	while (curr) {
-		struct search_item *item = curr->data;
+		item = curr->data;
 
 		if (do_search(search, item) < 0)
 			goto err;
@@ -809,14 +828,35 @@ out:
 		char tmp[1024];
 
 		g_snprintf(tmp, sizeof(tmp), "Done (%d found).", search->found);
+		search->idle_id = 0;
 		stop_search(search, tmp);
+		return G_SOURCE_REMOVE;
 	}
 
-	return curr != NULL;
+	return G_SOURCE_CONTINUE;
+
+err:
+	{
+		char tmp[1024];
+
+		g_snprintf(tmp, sizeof(tmp), "Failed (at %s).",
+			   item && item->name ? item->name : "unknown");
+		search->idle_id = 0;
+		stop_search(search, tmp);
+		return G_SOURCE_REMOVE;
+	}
 }
 
 static void start_search(struct search_status *search, const gchar *text)
 {
+	if (dwarf == NULL)
+		return;
+
+	if (search->idle_id != 0) {
+		g_source_remove(search->idle_id);
+		search->idle_id = 0;
+	}
+
 	/* delete previous result */
 	gtk_tree_store_clear(GTK_TREE_STORE(gtk_tree_view_get_model(search->result)));
 	search->found = 0;
@@ -840,17 +880,22 @@ static void start_search(struct search_status *search, const gchar *text)
 	search->with_decl = gtk_toggle_button_get_active(search->decl);
 
 	search->on_going = TRUE;
-	g_idle_add((GSourceFunc)search_handler, search);
+	search->idle_id = g_idle_add(search_handler, search);
 }
 
 static void stop_search(struct search_status *search, const gchar *msg)
 {
+	if (search->idle_id != 0) {
+		g_source_remove(search->idle_id);
+		search->idle_id = 0;
+	}
+
 	search->on_going = FALSE;
 	g_object_set(search->entry, "editable", TRUE, NULL);
 	gtk_button_set_label(search->button, "Search");
 
 	g_snprintf(search->msgbuf, sizeof(search->msgbuf), "Searching '%s' ... %s",
-		   search->text, msg);
+		   search->text ?: "", msg);
 
 	gtk_statusbar_pop(search->status, search->ctx_id);
 	gtk_statusbar_push(search->status, search->ctx_id, search->msgbuf);
@@ -868,6 +913,9 @@ static void on_search_button(GtkButton *button, gpointer data)
 	const gchar *text;
 
 	if (!search->on_going) {
+		if (dwarf == NULL)
+			return;
+
 		/* at least one of the check boxes should be set */
 		if (!gtk_toggle_button_get_active(search->func) &&
 		    !gtk_toggle_button_get_active(search->var))
@@ -918,7 +966,7 @@ static void on_search_result(GtkTreeView *view, GtkTreePath *path,
 
 static void setup_search_status(GtkBuilder *builder)
 {
-	search = g_malloc(sizeof(*search));
+	search = g_malloc0(sizeof(*search));
 
 	search->on_going = FALSE;
 	search->text = NULL;
